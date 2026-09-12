@@ -1,0 +1,403 @@
+name: Safari - Build Extension for Mac App Store
+
+on:
+  workflow_dispatch:
+    inputs:
+      browser_branch:
+        description: 'Branch of SAFARI_SOURCE_REPO_PATH'
+        required: true
+        default: 'main'
+        type: string
+      safari_branch:
+        description: 'Branch of SAFARI_XCODE_REPO_PATH'
+        required: true
+        default: 'main'
+        type: string
+      bundle_identifier:
+        description: 'Host App Bundle Identifier'
+        required: true
+        default: 'com.nextmatrix.nodeauth.safari'
+        type: string
+      upload_to_asc:
+        description: 'Upload exported .pkg to App Store Connect'
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  build_and_submit_mac_appstore:
+    name: Build Extension .pkg
+    runs-on: macos-latest
+
+    steps:
+      - name: Check Required Secrets
+        run: |
+          MISSING=0
+          check_secret() {
+            local name="$1"
+            local val="$2"
+            if [ -z "$val" ]; then
+              echo "❌ 缺少必需 Secret: $name"
+              MISSING=1
+            fi
+          }
+
+          check_secret "SAFARI_SOURCE_REPO_PATH" "${{ secrets.SAFARI_SOURCE_REPO_PATH }}"
+          check_secret "SAFARI_XCODE_REPO_PATH" "${{ secrets.SAFARI_XCODE_REPO_PATH }}"
+          check_secret "MASTER_GITHUB_TOKEN" "${{ secrets.MASTER_GITHUB_TOKEN }}"
+          check_secret "APPLE_TEAM_ID" "${{ secrets.APPLE_TEAM_ID }}"
+          check_secret "SAFARI_APP_DIST_CERT_P12" "${{ secrets.SAFARI_APP_DIST_CERT_P12 }}"
+          check_secret "SAFARI_APP_DIST_CERT_PASSWORD" "${{ secrets.SAFARI_APP_DIST_CERT_PASSWORD }}"
+          check_secret "SAFARI_INSTALLER_CERT_P12" "${{ secrets.SAFARI_INSTALLER_CERT_P12 }}"
+          check_secret "SAFARI_INSTALLER_CERT_PASSWORD" "${{ secrets.SAFARI_INSTALLER_CERT_PASSWORD }}"
+          check_secret "SAFARI_APP_PROVISION_PROFILE" "${{ secrets.SAFARI_APP_PROVISION_PROFILE }}"
+          check_secret "SAFARI_EXTENSION_PROVISION_PROFILE" "${{ secrets.SAFARI_EXTENSION_PROVISION_PROFILE }}"
+
+          if [ "${{ inputs.upload_to_asc }}" = "true" ]; then
+            check_secret "SAFARI_ASC_APP_ID" "${{ secrets.SAFARI_ASC_APP_ID }}"
+            check_secret "SAFARI_ASC_KEY_ID" "${{ secrets.SAFARI_ASC_KEY_ID }}"
+            check_secret "SAFARI_ASC_ISSUER_ID" "${{ secrets.SAFARI_ASC_ISSUER_ID }}"
+            check_secret "SAFARI_ASC_API_KEY_P8" "${{ secrets.SAFARI_ASC_API_KEY_P8 }}"
+          fi
+
+          if [ "$MISSING" -eq 1 ]; then
+            echo "❌ 环境变量或 Secrets 配置不完整，请前往仓库 Settings -> Secrets and variables -> Actions 完善"
+            exit 1
+          fi
+          echo "✅ 所有必需 Secret 校验通过"
+
+      - name: Checkout Browser Extension Source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SAFARI_SOURCE_REPO_PATH }}
+          token: ${{ secrets.MASTER_GITHUB_TOKEN }}
+          ref: ${{ inputs.browser_branch }}
+          path: browser
+
+      - name: Checkout Safari Xcode Container
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SAFARI_XCODE_REPO_PATH }}
+          token: ${{ secrets.MASTER_GITHUB_TOKEN }}
+          ref: ${{ inputs.safari_branch }}
+          path: safari
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: browser/package-lock.json
+
+      - name: Build Safari Web Assets & Sync to Xcode Resources
+        run: |
+          cd "${GITHUB_WORKSPACE}/browser"
+          APP_VERSION=$(node -p "require('./package.json').version")
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+
+          npm ci
+          npm run build:safari
+
+          MANIFEST_FILE=$(find "${GITHUB_WORKSPACE}/safari" -maxdepth 4 -name "manifest.json" | head -n 1)
+          if [ -z "$MANIFEST_FILE" ]; then
+            echo "❌ 未在 safari 仓库中找到 Extension Resources/manifest.json"
+            exit 1
+          fi
+          RESOURCES_DIR=$(dirname "$MANIFEST_FILE")
+          echo "Syncing Web assets into: $RESOURCES_DIR"
+          find "$RESOURCES_DIR" -mindepth 1 -delete
+          cp -R "${GITHUB_WORKSPACE}/browser/dist/." "$RESOURCES_DIR/"
+
+          # 同步 macOS Host App 静态资产与 Extension 源码/Entitlements
+          if [ -d "${GITHUB_WORKSPACE}/browser/safari" ]; then
+            TARGET_APP_DIR=$(find "${GITHUB_WORKSPACE}/safari" -maxdepth 2 -type d -name "*Safari*" ! -path "*Extension*" | head -n 1)
+            TARGET_EXT_DIR=$(find "${GITHUB_WORKSPACE}/safari" -maxdepth 2 -type d -name "*Extension*" | head -n 1)
+
+            if [ -n "$TARGET_APP_DIR" ]; then
+              echo "🎨 Syncing Host App assets from browser/safari to $TARGET_APP_DIR..."
+              find "${GITHUB_WORKSPACE}/browser/safari" -maxdepth 1 ! -name "safari" ! -name "extension" -exec cp -R {} "$TARGET_APP_DIR/" \;
+              cp "${GITHUB_WORKSPACE}/browser/safari/NodeAuthSafari.entitlements" "$TARGET_APP_DIR/NodeAuth for Safari.entitlements" 2>/dev/null || true
+
+              # 注入 Mac App Store 必需的应用分类 (LSApplicationCategoryType)
+              for plist in "$TARGET_APP_DIR/Info.plist" $(find "$TARGET_APP_DIR" -maxdepth 2 -name "Info.plist" 2>/dev/null); do
+                if [ -f "$plist" ]; then
+                  /usr/libexec/PlistBuddy -c "Set :LSApplicationCategoryType public.app-category.utilities" "$plist" 2>/dev/null || \
+                  /usr/libexec/PlistBuddy -c "Add :LSApplicationCategoryType string public.app-category.utilities" "$plist" 2>/dev/null || true
+                  echo "🏷️ Injected LSApplicationCategoryType into $plist"
+                fi
+              done
+            fi
+
+            if [ -n "$TARGET_EXT_DIR" ] && [ -d "${GITHUB_WORKSPACE}/browser/safari/extension" ]; then
+              echo "🧩 Syncing Safari Extension native handler & entitlements to $TARGET_EXT_DIR..."
+              cp -R "${GITHUB_WORKSPACE}/browser/safari/extension/." "$TARGET_EXT_DIR/"
+              cp "${GITHUB_WORKSPACE}/browser/safari/extension/NodeAuthSafariExtension.entitlements" "$TARGET_EXT_DIR/NodeAuth for Safari Extension.entitlements" 2>/dev/null || true
+            fi
+          fi
+
+      - name: Import Mac App Store Certificates & Provisioning Profiles
+        env:
+          APP_DIST_P12_B64: ${{ secrets.SAFARI_APP_DIST_CERT_P12 }}
+          APP_DIST_PASS: ${{ secrets.SAFARI_APP_DIST_CERT_PASSWORD }}
+          INSTALLER_P12_B64: ${{ secrets.SAFARI_INSTALLER_CERT_P12 }}
+          INSTALLER_PASS: ${{ secrets.SAFARI_INSTALLER_CERT_PASSWORD }}
+          APP_PROFILE_B64: ${{ secrets.SAFARI_APP_PROVISION_PROFILE }}
+          EXT_PROFILE_B64: ${{ secrets.SAFARI_EXTENSION_PROVISION_PROFILE }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/safari-asc.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+          echo "$APP_DIST_P12_B64" | base64 --decode > "${RUNNER_TEMP}/mac_app_dist.p12"
+          echo "$INSTALLER_P12_B64" | base64 --decode > "${RUNNER_TEMP}/mac_installer.p12"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "${RUNNER_TEMP}/mac_app_dist.p12" -k "$KEYCHAIN_PATH" -P "$APP_DIST_PASS" -T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/productbuild
+          security import "${RUNNER_TEMP}/mac_installer.p12" -k "$KEYCHAIN_PATH" -P "$INSTALLER_PASS" -T /usr/bin/productbuild -T /usr/bin/productsign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          APP_DIST_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -E "3rd Party Mac Developer Application|Apple Distribution" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          INSTALLER_IDENTITY=$(security find-identity -v "$KEYCHAIN_PATH" | grep -E "3rd Party Mac Developer Installer|Mac Installer Distribution" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$APP_DIST_IDENTITY" ] || [ -z "$INSTALLER_IDENTITY" ]; then
+            echo "❌ 未能识别 Mac App Distribution 或 Mac Installer Distribution 证书"
+            security find-identity -v "$KEYCHAIN_PATH"
+            exit 1
+          fi
+          echo "APP_DIST_IDENTITY=${APP_DIST_IDENTITY}" >> "$GITHUB_ENV"
+          echo "INSTALLER_IDENTITY=${INSTALLER_IDENTITY}" >> "$GITHUB_ENV"
+          echo "✅ Using App Distribution: $APP_DIST_IDENTITY"
+          echo "✅ Using Installer Distribution: $INSTALLER_IDENTITY"
+
+          PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILES_DIR"
+
+          echo "$APP_PROFILE_B64" | base64 --decode > "${RUNNER_TEMP}/app.provisionprofile"
+          security cms -D -i "${RUNNER_TEMP}/app.provisionprofile" > "${RUNNER_TEMP}/app_profile.plist"
+          APP_PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" "${RUNNER_TEMP}/app_profile.plist")
+          cp "${RUNNER_TEMP}/app.provisionprofile" "${PROFILES_DIR}/${APP_PROFILE_UUID}.provisionprofile"
+          cp "${RUNNER_TEMP}/app.provisionprofile" "${PROFILES_DIR}/${APP_PROFILE_UUID}.mobileprovision"
+
+          echo "$EXT_PROFILE_B64" | base64 --decode > "${RUNNER_TEMP}/ext.provisionprofile"
+          security cms -D -i "${RUNNER_TEMP}/ext.provisionprofile" > "${RUNNER_TEMP}/ext_profile.plist"
+          EXT_PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" "${RUNNER_TEMP}/ext_profile.plist")
+          cp "${RUNNER_TEMP}/ext.provisionprofile" "${PROFILES_DIR}/${EXT_PROFILE_UUID}.provisionprofile"
+          cp "${RUNNER_TEMP}/ext.provisionprofile" "${PROFILES_DIR}/${EXT_PROFILE_UUID}.mobileprovision"
+
+          echo "APP_PROFILE_UUID=${APP_PROFILE_UUID}" >> "$GITHUB_ENV"
+          echo "EXT_PROFILE_UUID=${EXT_PROFILE_UUID}" >> "$GITHUB_ENV"
+          echo "✅ Installed profiles: app=${APP_PROFILE_UUID}, ext=${EXT_PROFILE_UUID}"
+
+      - name: Configure Target Manual Signing & Archive (.xcarchive)
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_identifier }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          cd "${GITHUB_WORKSPACE}/safari"
+          PROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          if [ -z "$PROJ" ]; then
+            echo "❌ 未在 safari 仓库中找到 .xcodeproj 工程文件"
+            exit 1
+          fi
+          SCHEME=$(xcodebuild -list -json -project "$PROJ" | python3 -c "import json,sys; print(json.load(sys.stdin)['project']['schemes'][0])")
+          if [ -z "$SCHEME" ]; then
+            echo "❌ 未能识别 Xcode Scheme"
+            exit 1
+          fi
+          echo "✅ Using Project: $PROJ, Scheme: $SCHEME"
+
+          python3 - <<'PYEOF'
+          import glob, os, re
+
+          bundle_id = os.environ["BUNDLE_ID"]
+          ext_bundle_id = f"{bundle_id}.extension"
+          team_id = os.environ["TEAM_ID"]
+          app_identity = os.environ["APP_DIST_IDENTITY"]
+          app_profile = os.environ["APP_PROFILE_UUID"]
+          ext_profile = os.environ["EXT_PROFILE_UUID"]
+
+          pbxproj_files = glob.glob("*.xcodeproj/project.pbxproj") or glob.glob("**/*.xcodeproj/project.pbxproj", recursive=True)
+          if not pbxproj_files:
+              raise SystemExit("❌ 未找到 project.pbxproj")
+          pbxproj_path = pbxproj_files[0]
+
+          with open(pbxproj_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          # 确保全局 TargetAttributes 中的 ProvisioningStyle 设为 Manual
+          content = re.sub(r"ProvisioningStyle\s*=\s*Automatic;", "ProvisioningStyle = Manual;", content)
+
+          app_entitlements = None
+          ext_entitlements = None
+          for p in glob.glob("**/*Safari*.entitlements", recursive=True):
+              if "Extension" in p:
+                  ext_entitlements = p.replace("\\", "/")
+              else:
+                  app_entitlements = p.replace("\\", "/")
+          if not ext_entitlements:
+              ext_entitlements = "NodeAuth for Safari Extension/NodeAuthSafariExtension.entitlements"
+          if not app_entitlements:
+              app_entitlements = "NodeAuth for Safari/NodeAuthSafari.entitlements"
+
+          def patch_config_block(match):
+              block = match.group(0)
+              if f"PRODUCT_BUNDLE_IDENTIFIER = {ext_bundle_id};" in block or f'PRODUCT_BUNDLE_IDENTIFIER = "{ext_bundle_id}";' in block:
+                  profile = ext_profile
+                  entitlements = ext_entitlements
+              elif f"PRODUCT_BUNDLE_IDENTIFIER = {bundle_id};" in block or f'PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}";' in block:
+                  profile = app_profile
+                  entitlements = app_entitlements
+              else:
+                  return block
+
+              block = re.sub(r"CODE_SIGN_STYLE = [^;]+;", "CODE_SIGN_STYLE = Manual;", block)
+              block = re.sub(r"DEVELOPMENT_TEAM = [^;]+;", f"DEVELOPMENT_TEAM = {team_id};", block)
+              if "DEVELOPMENT_TEAM" not in block:
+                  block = block.replace("CODE_SIGN_STYLE = Manual;", f"CODE_SIGN_STYLE = Manual;\n\t\t\t\tDEVELOPMENT_TEAM = {team_id};")
+
+              if "CODE_SIGN_IDENTITY" in block:
+                  block = re.sub(r'"?CODE_SIGN_IDENTITY(?:\[[^\]]+\])?"?\s*=\s*[^;]+;', f'"CODE_SIGN_IDENTITY" = "{app_identity}";', block)
+              else:
+                  block = block.replace("CODE_SIGN_STYLE = Manual;", f'CODE_SIGN_STYLE = Manual;\n\t\t\t\t"CODE_SIGN_IDENTITY" = "{app_identity}";')
+
+              if "PROVISIONING_PROFILE_SPECIFIER" in block:
+                  block = re.sub(r"PROVISIONING_PROFILE_SPECIFIER = [^;]+;", f'PROVISIONING_PROFILE_SPECIFIER = "{profile}";', block)
+              else:
+                  block = block.replace("CODE_SIGN_STYLE = Manual;", f'CODE_SIGN_STYLE = Manual;\n\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "{profile}";')
+
+              if "CODE_SIGN_ENTITLEMENTS" in block:
+                  block = re.sub(r"CODE_SIGN_ENTITLEMENTS\s*=\s*[^;]+;", f'CODE_SIGN_ENTITLEMENTS = "{entitlements}";', block)
+              else:
+                  block = block.replace("CODE_SIGN_STYLE = Manual;", f'CODE_SIGN_STYLE = Manual;\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = "{entitlements}";')
+              return block
+
+          content = re.sub(
+              r"[0-9A-F]{24}\s*/\*.*?\*/\s*=\s*\{\s*isa = XCBuildConfiguration;[\s\S]*?buildSettings = \{[\s\S]*?\};\s*name = [^;]+;\s*\};",
+              patch_config_block,
+              content,
+          )
+          with open(pbxproj_path, "w", encoding="utf-8") as f:
+              f.write(content)
+          PYEOF
+
+          ARCHIVE_PATH="${GITHUB_WORKSPACE}/build/NodeAuthSafariAppStore.xcarchive"
+          xcodebuild archive \
+            -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=macOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            MACOSX_DEPLOYMENT_TARGET=13.3 \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${{ env.APP_VERSION }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}"
+
+          cat <<EOF > "${RUNNER_TEMP}/ExportOptions.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingCertificate</key>
+            <string>${APP_DIST_IDENTITY}</string>
+            <key>installerSigningCertificate</key>
+            <string>${INSTALLER_IDENTITY}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${APP_PROFILE_UUID}</string>
+              <key>${BUNDLE_ID}.extension</key>
+              <string>${EXT_PROFILE_UUID}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          mkdir -p "${GITHUB_WORKSPACE}/out"
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "${GITHUB_WORKSPACE}/out" \
+            -exportOptionsPlist "${RUNNER_TEMP}/ExportOptions.plist"
+
+          PKG_PATH=$(find "${GITHUB_WORKSPACE}/out" -maxdepth 1 -name "*.pkg" | head -n 1)
+          if [ -z "$PKG_PATH" ]; then
+            echo "❌ 未生成 .pkg 安装包"
+            exit 1
+          fi
+          echo "PKG_PATH=${PKG_PATH}" >> "$GITHUB_ENV"
+          ls -lh "$PKG_PATH"
+
+      - name: Upload .pkg to App Store Connect
+        if: ${{ inputs.upload_to_asc }}
+        env:
+          ASC_KEY_ID: ${{ secrets.SAFARI_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.SAFARI_ASC_ISSUER_ID }}
+          ASC_KEY_P8_B64: ${{ secrets.SAFARI_ASC_API_KEY_P8 }}
+          ASC_APP_ID: ${{ secrets.SAFARI_ASC_APP_ID }}
+          BUNDLE_ID: ${{ inputs.bundle_identifier }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          P8_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          if echo "$ASC_KEY_P8_B64" | grep -q "BEGIN PRIVATE KEY"; then
+            echo "$ASC_KEY_P8_B64" > "$P8_FILE"
+          else
+            echo "$ASC_KEY_P8_B64" | base64 --decode > "$P8_FILE"
+          fi
+          chmod 600 "$P8_FILE"
+
+          xcrun altool --upload-package "${{ env.PKG_PATH }}" \
+            --type osx \
+            --apple-id "$ASC_APP_ID" \
+            --bundle-id "$BUNDLE_ID" \
+            --bundle-version "${{ github.run_number }}" \
+            --bundle-short-version-string "${{ env.APP_VERSION }}" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Package .pkg Backup Artifact
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          cd "${GITHUB_WORKSPACE}/out"
+          PKG_NAME=$(basename "${{ env.PKG_PATH }}")
+          if [ -n "$ARTIFACT_PASSWORD" ]; then
+            echo "🔒 使用密码加密压缩备份产物..."
+            ZIP_NAME="NodeAuth-Safari-v${{ env.APP_VERSION }}-AppStore-pkg-Encrypted.zip"
+            zip -q -P "$ARTIFACT_PASSWORD" "$ZIP_NAME" "$PKG_NAME"
+            echo "ARTIFACT_PATH=${GITHUB_WORKSPACE}/out/${ZIP_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "📦 未配置 ARTIFACT_PASSWORD，直接备份原始 .pkg 文件..."
+            echo "ARTIFACT_PATH=${{ env.PKG_PATH }}" >> "$GITHUB_ENV"
+          fi
+          echo "HAS_ARTIFACT=true" >> "$GITHUB_ENV"
+
+      - name: Upload .pkg Artifact
+        if: ${{ env.HAS_ARTIFACT == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NodeAuth-Safari-v${{ env.APP_VERSION }}-AppStore
+          path: ${{ env.ARTIFACT_PATH }}
+          retention-days: 7
+
+      - name: Cleanup Keychain, Certificates, Profiles & API Keys
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "${RUNNER_TEMP}/mac_app_dist.p12" "${RUNNER_TEMP}/mac_installer.p12" \
+                "${RUNNER_TEMP}/app.provisionprofile" "${RUNNER_TEMP}/ext.provisionprofile" \
+                "${RUNNER_TEMP}/app_profile.plist" "${RUNNER_TEMP}/ext_profile.plist" \
+                "${RUNNER_TEMP}/ExportOptions.plist"
+          rm -rf "$HOME/.appstoreconnect/private_keys"
+          rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles/"*.provisionprofile
+          rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision
+          rm -rf "${GITHUB_WORKSPACE}/out" "${GITHUB_WORKSPACE}/build"

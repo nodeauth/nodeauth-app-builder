@@ -1,0 +1,524 @@
+name: Maestro E2E Tests (iOS Simulator)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Git branch to build and test'
+        required: true
+        default: 'main'
+        type: string
+      test_target:
+        description: 'Maestro suite or flow path (e.g. .maestro/suites/smoke.yaml)'
+        required: true
+        default: '.maestro/suites/smoke.yaml'
+        type: string
+      include_tags:
+        description: 'Optional Maestro --include-tags (comma-separated, e.g. smoke,p0)'
+        required: false
+        default: ''
+        type: string
+      exclude_tags:
+        description: 'Optional Maestro --exclude-tags (comma-separated)'
+        required: false
+        default: ''
+        type: string
+      ios_device:
+        description: 'iOS Simulator device name (or auto for latest available iPhone >= iOS 18)'
+        required: false
+        default: 'auto'
+        type: string
+      build_configuration:
+        description: 'Build configuration (Release embeds JS bundle for standalone CI E2E)'
+        required: true
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+      skip_prebuild:
+        description: 'Skip expo prebuild --clean and use committed ios/ directory directly'
+        required: false
+        default: false
+        type: boolean
+      force_rebuild:
+        description: 'Ignore cached NodeAuth.app and perform a clean build'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: maestro-ios-e2e-${{ inputs.target_branch }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-test:
+    name: Run Maestro E2E on iOS
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.MASTER_REPO_PATH }}
+          token: ${{ secrets.MASTER_GITHUB_TOKEN }}
+          ref: ${{ inputs.target_branch }}
+
+      - name: 校验测试目标路径
+        run: |
+          if [ ! -e "${{ inputs.test_target }}" ]; then
+            echo "❌ 未找到指定的 Maestro 测试目标: ${{ inputs.test_target }}"
+            exit 1
+          fi
+          echo "✅ 测试目标就绪: ${{ inputs.test_target }}"
+
+      - name: Compute Build Fingerprints & Xcode Metadata
+        id: fp
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib
+          import os
+          import re
+          import subprocess
+          import sys
+
+          raw_xcode = subprocess.check_output(["xcodebuild", "-version"], text=True)
+          xcode_ver = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_xcode.strip()).strip("-")
+
+          SKIP_DIRS = {".git", "node_modules", "Pods", "build", ".DS_Store"}
+
+          def hash_targets(targets):
+              h = hashlib.sha256()
+              collected = []
+              for target in targets:
+                  if not os.path.exists(target):
+                      continue
+                  if os.path.isfile(target):
+                      collected.append(target)
+                  else:
+                      for root, dirs, files in os.walk(target):
+                          dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                          for fn in sorted(files):
+                              if fn == ".DS_Store":
+                                  continue
+                              collected.append(os.path.join(root, fn))
+              for path in sorted(set(collected)):
+                  h.update(path.encode("utf-8"))
+                  h.update(b"\0")
+                  with open(path, "rb") as f:
+                      while True:
+                          chunk = f.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          h.update(chunk)
+                  h.update(b"\0")
+              return h.hexdigest()[:24]
+
+          app_targets = [
+              "ios",
+              "targets",
+              "modules",
+              "plugins",
+              "app.config.js",
+              "package-lock.json",
+              "src",
+              "assets",
+              "babel.config.js",
+              "tsconfig.json",
+              "package.json",
+              "scripts/prepare.js",
+              "expo-env.d.ts",
+          ]
+
+          app_hash = hash_targets(app_targets)
+
+          print(f"Xcode={xcode_ver} app_hash={app_hash}", file=sys.stderr)
+          print(f"xcode_ver={xcode_ver}")
+          print(f"app_hash={app_hash}")
+          PY
+
+      - name: Restore Built NodeAuth.app Cache (Skip Build on Exact Hit)
+        id: app_cache
+        if: ${{ !inputs.force_rebuild }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .e2e-ios-app
+          key: ios-app-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.fp.outputs.xcode_ver }}-${{ inputs.build_configuration }}-prebuild_${{ !inputs.skip_prebuild }}-${{ steps.fp.outputs.app_hash }}
+
+      - name: Report Build Cache Status
+        run: |
+          if [ "${{ steps.app_cache.outputs.cache-hit }}" = "true" ] && [ -d ".e2e-ios-app/NodeAuth.app" ]; then
+            echo "⚡ 命中 NodeAuth.app 编译产物缓存（源码未变更，跳过 npm ci / prebuild / pod install / xcodebuild）"
+          else
+            echo "🔨 未命中完整产物缓存（force_rebuild=${{ inputs.force_rebuild }}），将执行构建"
+          fi
+
+      - name: Select iOS Simulator
+        id: sim
+        env:
+          REQUESTED_DEVICE: ${{ inputs.ios_device }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          requested = (os.environ.get("REQUESTED_DEVICE") or "auto").strip()
+          devices_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          runtimes_data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "available", "-j"]))
+
+          def parse_ios_version(runtime_id: str):
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)(?:-(\d+))?$", runtime_id)
+              if not m:
+                  return None
+              return tuple(int(x or 0) for x in m.groups())
+
+          runtime_versions = {}
+          for rt in runtimes_data.get("runtimes", []):
+              rid = rt.get("identifier", "")
+              ver = parse_ios_version(rid)
+              if ver is not None and rt.get("isAvailable", True):
+                  runtime_versions[rid] = ver
+
+          candidates = []
+          for rid, dev_list in devices_data.get("devices", {}).items():
+              ver = runtime_versions.get(rid) or parse_ios_version(rid)
+              if ver is None:
+                  continue
+              for dev in dev_list:
+                  if not dev.get("isAvailable", True):
+                      continue
+                  name = dev.get("name", "")
+                  if "iPhone" not in name:
+                      continue
+                  candidates.append((ver, rid, name, dev["udid"], dev.get("state", ""), dev.get("deviceTypeIdentifier", "")))
+
+          if not candidates:
+              print("No available iPhone simulators found.", file=sys.stderr)
+              sys.exit(1)
+
+          # credentialprovider extension sets IPHONEOS_DEPLOYMENT_TARGET = 18.0; prefer >= 18.0 when available
+          modern = [c for c in candidates if c[0] >= (18, 0, 0)]
+          pool = modern if modern else candidates
+
+          if requested and requested.lower() != "auto":
+              exact = [c for c in pool if c[2].lower() == requested.lower()]
+              partial = [c for c in pool if requested.lower() in c[2].lower()]
+              matched = exact or partial
+              if not matched:
+                  print(f"Requested simulator '{requested}' not found. Available: {sorted(set(c[2] for c in pool))}", file=sys.stderr)
+                  sys.exit(1)
+              pool = matched
+
+          # Avoid picking iPhone Air / SE over standard iPhones when auto-selecting
+          pool.sort(key=lambda c: (c[0], "Air" not in c[2] and "SE" not in c[2], c[4] == "Booted", c[2]), reverse=True)
+          ver, rid, name, udid, _, dtype = pool[0]
+          ver_str = ".".join(str(x) for x in ver[:2])
+          print(f"Selected simulator: {name} (iOS {ver_str}, UDID={udid})", file=sys.stderr)
+          print(f"udid={udid}")
+          print(f"runtime_id={rid}")
+          print(f"device_type={dtype}")
+          PY
+
+          if ! grep -q '^udid=.' "$GITHUB_OUTPUT"; then
+            echo "❌ 未能解析到可用 iPhone 模拟器 UDID"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        if: ${{ steps.app_cache.outputs.cache-hit != 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Dependencies
+        if: ${{ steps.app_cache.outputs.cache-hit != 'true' }}
+        run: npm ci --legacy-peer-deps
+
+      - name: Prebuild iOS
+        if: ${{ steps.app_cache.outputs.cache-hit != 'true' && !inputs.skip_prebuild }}
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Restore CocoaPods Cache
+        id: pods_cache
+        if: ${{ steps.app_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-pods-${{ hashFiles('ios/Podfile', 'ios/Podfile.properties.json', 'package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+
+      - name: Install CocoaPods
+        id: pods_install
+        if: ${{ steps.app_cache.outputs.cache-hit != 'true' }}
+        working-directory: ios
+        run: pod install
+
+      - name: Save CocoaPods Cache
+        if: ${{ !cancelled() && steps.app_cache.outputs.cache-hit != 'true' && steps.pods_install.outcome == 'success' && steps.pods_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-pods-${{ hashFiles('ios/Podfile', 'ios/Podfile.properties.json', 'package-lock.json') }}
+
+      - name: Build App for iOS Simulator (${{ inputs.build_configuration }})
+        id: build_app
+        if: ${{ steps.app_cache.outputs.cache-hit != 'true' }}
+        working-directory: ios
+        env:
+          # 为 Release 离线 JS Bundle 打包预留充足内存，防止 Metro OOM
+          NODE_OPTIONS: "--max-old-space-size=4096"
+        run: |
+          if [ ! -d "NodeAuth.xcworkspace" ]; then
+            echo "❌ 未找到 ios/NodeAuth.xcworkspace，请确认 pod install 成功"
+            exit 1
+          fi
+          # 按 Expo CLI 与 Xcode 模拟器规范启用原生 ad-hoc 签名 ("-")，让 Xcode 自动生成 .xcent + DER 权限块（兼容 expo-secure-store）
+          xcodebuild \
+            -workspace NodeAuth.xcworkspace \
+            -scheme NodeAuth \
+            -configuration "${{ inputs.build_configuration }}" \
+            -sdk iphonesimulator \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build \
+            ONLY_ACTIVE_ARCH=YES \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            COCOAPODS_PARALLEL_CODE_SIGN=true \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+          BUILT_APP="build/Build/Products/${{ inputs.build_configuration }}-iphonesimulator/NodeAuth.app"
+          if [ ! -d "$BUILT_APP" ]; then
+            echo "❌ 未找到编译产物: $BUILT_APP"
+            ls -la build/Build/Products/ || true
+            exit 1
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "$BUILT_APP"
+          codesign -dv --entitlements - "$BUILT_APP" 2>&1 || true
+
+          rm -rf ../.e2e-ios-app
+          mkdir -p ../.e2e-ios-app
+          ditto "$BUILT_APP" ../.e2e-ios-app/NodeAuth.app
+
+      - name: Save Built NodeAuth.app Cache
+        if: ${{ !cancelled() && !inputs.force_rebuild && steps.app_cache.outputs.cache-hit != 'true' && steps.build_app.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .e2e-ios-app
+          key: ios-app-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.fp.outputs.xcode_ver }}-${{ inputs.build_configuration }}-prebuild_${{ !inputs.skip_prebuild }}-${{ steps.fp.outputs.app_hash }}
+
+      - name: Boot, Install & Launch App on Simulator
+        id: boot_sim
+        run: |
+          SIM_UDID="${{ steps.sim.outputs.udid }}"
+          RUNTIME_ID="${{ steps.sim.outputs.runtime_id }}"
+          DEVICE_TYPE="${{ steps.sim.outputs.device_type }}"
+
+          boot_and_verify() {
+            local target_udid="$1"
+            xcrun simctl boot "$target_udid" || true
+            sleep 2
+            set +e
+            xcrun simctl bootstatus "$target_udid" -b 2>&1 | tee /tmp/sim-bootstatus.log
+            local status_rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$status_rc" -ne 0 ] || grep -q "Data Migration Failed" /tmp/sim-bootstatus.log; then
+              return 1
+            fi
+            return 0
+          }
+
+          # 预先擦除 Runner 预置模拟器上的残余状态，规避 Xcode 26 CI 常见的 Data Migration Failed (Status=3)
+          xcrun simctl shutdown "$SIM_UDID" 2>/dev/null || true
+          xcrun simctl erase "$SIM_UDID" || true
+
+          if ! boot_and_verify "$SIM_UDID"; then
+            echo "⚠️ 模拟器 $SIM_UDID 启动遇到 Data Migration Failed，重启 CoreSimulatorService 并创建全新设备..."
+            xcrun simctl shutdown all 2>/dev/null || true
+            killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
+            sleep 2
+            if [ -n "$DEVICE_TYPE" ] && [ -n "$RUNTIME_ID" ]; then
+              NEW_UDID=$(xcrun simctl create "NodeAuth-CI-iPhone" "$DEVICE_TYPE" "$RUNTIME_ID")
+              SIM_UDID="$NEW_UDID"
+              echo "✅ 已创建全新模拟器: $SIM_UDID"
+              if ! boot_and_verify "$SIM_UDID"; then
+                echo "❌ 新建模拟器依然启动失败"
+                exit 1
+              fi
+            else
+              echo "❌ 模拟器 Data Migration Failed 且缺少新建参数"
+              exit 1
+            fi
+          fi
+
+          echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
+
+          boot_and_verify() {
+            local target_udid="$1"
+            xcrun simctl boot "$target_udid" || true
+            set +e
+            xcrun simctl bootstatus "$target_udid" -b 2>&1 | tee /tmp/sim-bootstatus.log
+            local status_rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$status_rc" -ne 0 ] || grep -q "Data Migration Failed" /tmp/sim-bootstatus.log; then
+              return 1
+            fi
+            return 0
+          }
+
+          if ! boot_and_verify "$SIM_UDID"; then
+            echo "⚠️ 模拟器 $SIM_UDID 启动遇到 Data Migration Failed，重启 CoreSimulatorService 并创建全新设备..."
+            xcrun simctl shutdown all || true
+            killall -9 com.apple.CoreSimulator.CoreSimulatorService || true
+            sleep 2
+            if [ -n "$DEVICE_TYPE" ] && [ -n "$RUNTIME_ID" ]; then
+              NEW_UDID=$(xcrun simctl create "NodeAuth-CI-iPhone" "$DEVICE_TYPE" "$RUNTIME_ID")
+              SIM_UDID="$NEW_UDID"
+              echo "✅ 已创建全新模拟器: $SIM_UDID"
+              if ! boot_and_verify "$SIM_UDID"; then
+                echo "❌ 新建模拟器依然启动失败"
+                exit 1
+              fi
+            else
+              echo "❌ 模拟器 Data Migration Failed 且缺少新建参数"
+              exit 1
+            fi
+          fi
+
+          echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
+
+          APP_PATH=".e2e-ios-app/NodeAuth.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "❌ 未找到可安装的 NodeAuth.app: $APP_PATH"
+            exit 1
+          fi
+          codesign --verify --deep --strict "$APP_PATH"
+          xcrun simctl uninstall "$SIM_UDID" com.nextmatrix.nodeauth || true
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          # 对齐 Android e2e-redroid/e2e-seed 的 am start -W 预启动，避免未写 - launchApp 的首条用例停在桌面
+          if ! xcrun simctl launch "$SIM_UDID" com.nextmatrix.nodeauth; then
+            echo "❌ xcrun simctl launch 失败，输出签名信息与崩溃报告:"
+            codesign -dvvv --entitlements :- "$APP_PATH" 2>&1 || true
+            ls -lt ~/Library/Logs/DiagnosticReports/NodeAuth* 2>/dev/null | head -n 5 || true
+            LATEST_IPS=$(ls -t ~/Library/Logs/DiagnosticReports/NodeAuth* 2>/dev/null | head -n 1 || true)
+            if [ -n "$LATEST_IPS" ]; then
+              head -n 80 "$LATEST_IPS" || true
+            fi
+            xcrun simctl spawn "$SIM_UDID" log show --style compact --last 2m --predicate '(process == "runningboardd" OR process == "amfid" OR process == "launchservicesd" OR process == "NodeAuth")' 2>&1 | tail -n 80 || true
+            exit 1
+          fi
+
+      - name: Install Maestro
+        run: |
+          java -version
+          curl -Ls "https://get.maestro.mobile.dev" | bash
+          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
+          "$HOME/.maestro/bin/maestro" --version
+
+      - name: Run Maestro Tests
+        env:
+          MAESTRO_CLI_NO_ANALYTICS: "1"
+          WEBDAV_URL: ${{ secrets.E2E_WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.E2E_WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.E2E_WEBDAV_PASS }}
+          S3_ENDPOINT: ${{ secrets.E2E_S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.E2E_S3_BUCKET }}
+          S3_REGION: ${{ secrets.E2E_S3_REGION }}
+          S3_ACCESS_KEY: ${{ secrets.E2E_S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.E2E_S3_SECRET_KEY }}
+          BACKUP_PASS: ${{ secrets.E2E_BACKUP_PASS }}
+          LICENSE_KEY_VALID: ${{ secrets.E2E_LICENSE_KEY_VALID }}
+          LICENSE_KEY_EXPIRED_MONTHLY: ${{ secrets.E2E_LICENSE_KEY_EXPIRED_MONTHLY }}
+          LICENSE_KEY_EXPIRED_ANNUAL: ${{ secrets.E2E_LICENSE_KEY_EXPIRED_ANNUAL }}
+          LICENSE_KEY_REVOKED: ${{ secrets.E2E_LICENSE_KEY_REVOKED }}
+          LICENSE_KEY_SUSPENDED: ${{ secrets.E2E_LICENSE_KEY_SUSPENDED }}
+          LICENSE_KEY_CROSS_PRODUCT: ${{ secrets.E2E_LICENSE_KEY_CROSS_PRODUCT }}
+        run: |
+          mkdir -p maestro-results
+          ARGS=(
+            --device "${{ steps.boot_sim.outputs.udid }}"
+            test "${{ inputs.test_target }}"
+            --debug-output maestro-results
+            --flatten-debug-output
+          )
+
+          if [ -n "${{ inputs.include_tags }}" ]; then
+            ARGS+=(--include-tags "${{ inputs.include_tags }}")
+          fi
+          if [ -n "${{ inputs.exclude_tags }}" ]; then
+            ARGS+=(--exclude-tags "${{ inputs.exclude_tags }}")
+          fi
+
+          for KEY in \
+            WEBDAV_URL WEBDAV_USER WEBDAV_PASS \
+            S3_ENDPOINT S3_BUCKET S3_REGION S3_ACCESS_KEY S3_SECRET_KEY \
+            BACKUP_PASS \
+            LICENSE_KEY_VALID LICENSE_KEY_EXPIRED_MONTHLY LICENSE_KEY_EXPIRED_ANNUAL \
+            LICENSE_KEY_REVOKED LICENSE_KEY_SUSPENDED LICENSE_KEY_CROSS_PRODUCT
+          do
+            VAL="${!KEY:-}"
+            if [ -n "$VAL" ]; then
+              ARGS+=(-e "${KEY}=${VAL}")
+            fi
+          done
+
+          # 确保 App 已处于前台且首屏有充足时间完成渲染，防止 Maestro 误判进 factory-reset
+          xcrun simctl launch "${{ steps.boot_sim.outputs.udid }}" com.nextmatrix.nodeauth || true
+          sleep 3
+          maestro "${ARGS[@]}"
+
+      - name: Collect iOS Simulator App Logs
+        if: always() && (steps.boot_sim.outputs.udid != '' || steps.sim.outputs.udid != '')
+        run: |
+          SIM_UDID="${{ steps.boot_sim.outputs.udid || steps.sim.outputs.udid }}"
+          mkdir -p maestro-results
+          xcrun simctl spawn "$SIM_UDID" log show --style compact --last 30m --predicate 'process == "NodeAuth"' > maestro-results/nodeauth-ios-system.log 2>&1 || true
+
+      - name: 加密测试报告与日志产物
+        if: always()
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          if [ ! -d "maestro-results" ] || [ -z "$(ls -A maestro-results 2>/dev/null)" ]; then
+            echo "ℹ️ 无测试日志或截图产物需要打包"
+            exit 0
+          fi
+          if [ -z "$ARTIFACT_PASSWORD" ]; then
+            echo "⚠️ 未配置 secrets.ARTIFACT_PASSWORD，为防止公开仓库泄露隐私，已跳过打包与上传"
+            rm -rf maestro-results
+            exit 0
+          fi
+          zip -q -P "$ARTIFACT_PASSWORD" -r "maestro-ios-results-${{ github.run_number }}-Encrypted.zip" maestro-results
+          echo "✅ 已生成加密测试报告压缩包: maestro-ios-results-${{ github.run_number }}-Encrypted.zip"
+
+      - name: 上传加密 Maestro 测试报告与日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maestro-ios-results-${{ github.run_number }}
+          path: maestro-ios-results-${{ github.run_number }}-Encrypted.zip
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Shutdown iOS Simulator & Cleanup Results
+        if: always()
+        run: |
+          SIM_UDID="${{ steps.boot_sim.outputs.udid || steps.sim.outputs.udid }}"
+          if [ -n "$SIM_UDID" ]; then
+            xcrun simctl shutdown "$SIM_UDID" || true
+          fi
+          rm -rf maestro-results maestro-ios-results-*-Encrypted.zip
