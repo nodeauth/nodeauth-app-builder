@@ -1,0 +1,444 @@
+name: Safari - Generate Extension Xcode Project
+
+on:
+  workflow_dispatch:
+    inputs:
+      browser_branch:
+        description: 'Source branch of browser extension repo'
+        required: true
+        default: 'main'
+        type: string
+      app_name:
+        description: 'macOS Host App display name'
+        required: true
+        default: 'NodeAuth for Safari'
+        type: string
+      bundle_identifier:
+        description: 'Host App Bundle Identifier'
+        required: true
+        default: 'com.nextmatrix.nodeauth.safari'
+        type: string
+      push_to_repo:
+        description: 'Commit and push generated Xcode project to SAFARI_XCODE_REPO_PATH'
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  generate_xcode:
+    name: Generate Extension Xcode Project
+    runs-on: macos-latest
+
+    steps:
+      - name: Check Required Secrets
+        run: |
+          if [ -z "${{ secrets.SAFARI_SOURCE_REPO_PATH }}" ] || [ -z "${{ secrets.SAFARI_XCODE_REPO_PATH }}" ] || [ -z "${{ secrets.MASTER_GITHUB_TOKEN }}" ]; then
+            echo "❌ 缺少必要 Secret: 请确认已配置 SAFARI_SOURCE_REPO_PATH、SAFARI_XCODE_REPO_PATH 与 MASTER_GITHUB_TOKEN"
+            exit 1
+          fi
+
+      - name: Checkout Browser Extension Source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SAFARI_SOURCE_REPO_PATH }}
+          token: ${{ secrets.MASTER_GITHUB_TOKEN }}
+          ref: ${{ inputs.browser_branch }}
+          path: browser
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: browser/package-lock.json
+
+      - name: Build Safari Web Extension Assets
+        working-directory: browser
+        run: |
+          APP_VERSION=$(node -p "require('./package.json').version")
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+          npm ci
+          npm run build:safari
+          ls -la dist/
+          cat dist/manifest.json
+
+      - name: Prepare Target Xcode Repository Workspace
+        env:
+          GH_TOKEN: ${{ secrets.MASTER_GITHUB_TOKEN }}
+          XCODE_REPO: ${{ secrets.SAFARI_XCODE_REPO_PATH }}
+        run: |
+          if git clone "https://x-access-token:${GH_TOKEN}@github.com/${XCODE_REPO}.git" safari-xcode; then
+            echo "✅ Cloned target repository"
+          else
+            mkdir -p safari-xcode
+            cd safari-xcode
+            git init -b main
+            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${XCODE_REPO}.git"
+          fi
+          cd "${GITHUB_WORKSPACE}/safari-xcode"
+          if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+            git checkout -B main
+          fi
+
+      - name: Generate macOS Safari Xcode Project via xcrun
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          BUNDLE_ID: ${{ inputs.bundle_identifier }}
+        run: |
+          CONVERTER=$(xcrun --find safari-web-extension-converter 2>/dev/null || xcrun --find safari-web-extension-packager)
+          echo "Using converter: $CONVERTER"
+          rm -rf "${GITHUB_WORKSPACE}/generated-xcode"
+          "$CONVERTER" \
+            --project-location "${GITHUB_WORKSPACE}/generated-xcode" \
+            --app-name "$APP_NAME" \
+            --bundle-identifier "$BUNDLE_ID" \
+            --macos-only \
+            --swift \
+            --copy-resources \
+            --no-open \
+            --no-prompt \
+            --force \
+            "${GITHUB_WORKSPACE}/browser/dist"
+
+          # 将生成目录内的项目拷贝进 safari-xcode 根目录（避免多套一层 app_name 目录）
+          GENERATED_ROOT="${GITHUB_WORKSPACE}/generated-xcode/${APP_NAME}"
+          if [ ! -d "$GENERATED_ROOT" ]; then
+            GENERATED_ROOT=$(find "${GITHUB_WORKSPACE}/generated-xcode" -maxdepth 2 -name "*.xcodeproj" -print -quit | xargs dirname)
+          fi
+          echo "Copying generated project from: $GENERATED_ROOT"
+          cp -R "${GENERATED_ROOT}/." "${GITHUB_WORKSPACE}/safari-xcode/"
+
+      - name: Sync Safari Host App Assets (Icons & UI) from Browser Repo
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          if [ -d "${GITHUB_WORKSPACE}/browser/safari" ]; then
+            TARGET_APP_DIR=$(find "${GITHUB_WORKSPACE}/safari-xcode" -maxdepth 2 -type d -name "${APP_NAME}" ! -path "*Extension*" | head -n 1)
+            if [ -z "$TARGET_APP_DIR" ]; then
+              TARGET_APP_DIR=$(find "${GITHUB_WORKSPACE}/safari-xcode" -maxdepth 2 -type d -name "*Safari*" ! -path "*Extension*" | head -n 1)
+            fi
+            TARGET_EXT_DIR=$(find "${GITHUB_WORKSPACE}/safari-xcode" -maxdepth 2 -type d -name "*Extension*" | head -n 1)
+
+            if [ -n "$TARGET_APP_DIR" ]; then
+              echo "🎨 Syncing custom macOS Host App assets from browser/safari to $TARGET_APP_DIR..."
+              find "${GITHUB_WORKSPACE}/browser/safari" -maxdepth 1 ! -name "safari" ! -name "extension" -exec cp -R {} "$TARGET_APP_DIR/" \;
+              cp "${GITHUB_WORKSPACE}/browser/safari/NodeAuthSafari.entitlements" "$TARGET_APP_DIR/NodeAuth for Safari.entitlements" 2>/dev/null || true
+            else
+              echo "⚠️ 未定位到 Host App 目录，跳过宿主资产同步"
+            fi
+
+            if [ -n "$TARGET_EXT_DIR" ] && [ -d "${GITHUB_WORKSPACE}/browser/safari/extension" ]; then
+              echo "🧩 Syncing Safari Extension native handler & entitlements to $TARGET_EXT_DIR..."
+              cp -R "${GITHUB_WORKSPACE}/browser/safari/extension/." "$TARGET_EXT_DIR/"
+              cp "${GITHUB_WORKSPACE}/browser/safari/extension/NodeAuthSafariExtension.entitlements" "$TARGET_EXT_DIR/NodeAuth for Safari Extension.entitlements" 2>/dev/null || true
+            else
+              echo "⚠️ 未定位到 Extension 目录或扩展源码不存在，跳过扩展代码同步"
+            fi
+          fi
+
+      - name: Normalize Extension Bundle ID, Versions, Signing Keys & Swift Identifiers
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_identifier }}
+          APP_VERSION: ${{ env.APP_VERSION }}
+        run: |
+          cd "${GITHUB_WORKSPACE}/safari-xcode"
+          python3 -c "import sys, textwrap; exec(compile(textwrap.dedent(sys.stdin.read()), '<stdin>', 'exec'))" << 'PYEOF'
+          import glob, json, os, plistlib, re, subprocess
+
+          bundle_id = os.environ["BUNDLE_ID"]
+          ext_bundle_id = f"{bundle_id}.extension"
+          app_version = os.environ["APP_VERSION"]
+
+          # 1. 规范化 project.pbxproj（Bundle ID 小写、移除 sdk 条件签名覆写、统一版本号、启用 Hardened Runtime）
+          pbxproj_files = glob.glob("*.xcodeproj/project.pbxproj")
+          if not pbxproj_files:
+              raise RuntimeError("project.pbxproj not found")
+
+          for path in pbxproj_files:
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+
+              parsed = json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", path]).decode("utf-8"))
+              objects = parsed.get("objects", {})
+
+              # 按 PBXNativeTarget 的 productType 精确映射两个 Target 的真实 Bundle ID
+              # （规避不同版本 Xcode safari-web-extension-converter 对 --bundle-identifier 的拼接差异）
+              config_to_bundle_id = {}
+              for obj_id, obj in objects.items():
+                  if obj.get("isa") != "PBXNativeTarget":
+                      continue
+                  ptype = obj.get("productType", "")
+                  if ptype == "com.apple.product-type.application":
+                      target_bid = bundle_id
+                  elif ptype == "com.apple.product-type.app-extension":
+                      target_bid = ext_bundle_id
+                  else:
+                      continue
+                  cfg_list_id = obj.get("buildConfigurationList")
+                  cfg_list = objects.get(cfg_list_id, {})
+                  for cfg_id in cfg_list.get("buildConfigurations", []):
+                      config_to_bundle_id[cfg_id] = target_bid
+
+              for cfg_id, target_bid in config_to_bundle_id.items():
+                  pattern = re.compile(
+                      rf"({re.escape(cfg_id)}\s*(?:/\*.*?\*/)?\s*=\s*\{{[\s\S]*?PRODUCT_BUNDLE_IDENTIFIER\s*=\s*)[^;]+(;)",
+                      re.MULTILINE,
+                  )
+                  content = pattern.sub(rf'\g<1>"{target_bid}"\2', content)
+
+              # 移除 [sdk=macosx*] 条件签名键，避免覆盖命令行传入的 CODE_SIGN_IDENTITY
+              content = re.sub(r'^\s*"?CODE_SIGN_IDENTITY\[sdk=[^\]]+\]"?\s*=\s*[^;]+;\n', "", content, flags=re.MULTILINE)
+
+              # 同步 App 与 Extension 两个 Target 的版本变量与最低系统要求 (macOS 13.3+ / Safari 16.4+)
+              if "MACOSX_DEPLOYMENT_TARGET" in content:
+                  content = re.sub(r"MACOSX_DEPLOYMENT_TARGET = [^;]+;", "MACOSX_DEPLOYMENT_TARGET = 13.3;", content)
+              else:
+                  content = content.replace("CODE_SIGN_STYLE = Automatic;", "CODE_SIGN_STYLE = Automatic;\n\t\t\t\tMACOSX_DEPLOYMENT_TARGET = 13.3;")
+
+              if "MARKETING_VERSION" in content:
+                  content = re.sub(r"MARKETING_VERSION = [^;]+;", f"MARKETING_VERSION = {app_version};", content)
+              else:
+                  content = content.replace("CODE_SIGN_STYLE = Automatic;", f"CODE_SIGN_STYLE = Automatic;\n\t\t\t\tMARKETING_VERSION = {app_version};")
+
+              if "CURRENT_PROJECT_VERSION" in content:
+                  content = re.sub(r"CURRENT_PROJECT_VERSION = [^;]+;", "CURRENT_PROJECT_VERSION = 1;", content)
+              else:
+                  content = content.replace("CODE_SIGN_STYLE = Automatic;", "CODE_SIGN_STYLE = Automatic;\n\t\t\t\tCURRENT_PROJECT_VERSION = 1;")
+
+              # 确保启用 Hardened Runtime（DMG 公证强制要求）
+              if "ENABLE_HARDENED_RUNTIME" in content:
+                  content = re.sub(r"ENABLE_HARDENED_RUNTIME = NO;", "ENABLE_HARDENED_RUNTIME = YES;", content)
+              else:
+                  content = content.replace(
+                      "CODE_SIGN_STYLE = Automatic;",
+                      "CODE_SIGN_STYLE = Automatic;\n\t\t\t\tENABLE_HARDENED_RUNTIME = YES;",
+                  )
+
+              # 为 App Target 与 Extension Target 注入 CODE_SIGN_ENTITLEMENTS
+              cfg_to_entitlements = {}
+              for obj_id, obj in objects.items():
+                  if obj.get("isa") != "PBXNativeTarget":
+                      continue
+                  ptype = obj.get("productType", "")
+                  tname = obj.get("name", "")
+                  if ptype == "com.apple.product-type.application":
+                      entitlements_path = f"{tname}/NodeAuthSafari.entitlements"
+                  elif ptype == "com.apple.product-type.app-extension":
+                      entitlements_path = f"{tname}/NodeAuthSafariExtension.entitlements"
+                  else:
+                      continue
+
+                  cfg_list_id = obj.get("buildConfigurationList")
+                  cfg_list = objects.get(cfg_list_id, {})
+                  for cfg_id in cfg_list.get("buildConfigurations", []):
+                      cfg_to_entitlements[cfg_id] = entitlements_path
+
+              def patch_entitlements_block(match):
+                  block = match.group(0)
+                  cfg_id = match.group(1)
+                  ent_path = cfg_to_entitlements.get(cfg_id)
+                  if not ent_path:
+                      return block
+                  if "CODE_SIGN_ENTITLEMENTS" in block:
+                      return re.sub(r"CODE_SIGN_ENTITLEMENTS\s*=\s*[^;]+;", f'CODE_SIGN_ENTITLEMENTS = "{ent_path}";', block)
+                  else:
+                      return re.sub(
+                          r"(buildSettings\s*=\s*\{)",
+                          f'\\1\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = "{ent_path}";',
+                          block
+                      )
+
+              content = re.sub(
+                  r"([0-9A-F]{24})\s*/\*.*?\*/\s*=\s*\{\s*isa = XCBuildConfiguration;[\s\S]*?buildSettings = \{[\s\S]*?\};\s*name = [^;]+;\s*\};",
+                  patch_entitlements_block,
+                  content,
+              )
+
+              # 清空随机/本机残留的 DEVELOPMENT_TEAM，由 CI 构建时动态注入
+              content = re.sub(r"DEVELOPMENT_TEAM = [^;]+;", 'DEVELOPMENT_TEAM = "";', content)
+
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+
+              # 打印各 Target buildSettings 便于日志审计
+              parsed_after = json.loads(subprocess.check_output(["plutil", "-convert", "json", "-o", "-", path]).decode("utf-8"))
+              for obj_id, obj in parsed_after.get("objects", {}).items():
+                  if obj.get("isa") == "XCBuildConfiguration":
+                      bs = obj.get("buildSettings", {})
+                      if "PRODUCT_BUNDLE_IDENTIFIER" in bs:
+                          print(
+                              f"[{obj.get('name')}] id={bs.get('PRODUCT_BUNDLE_IDENTIFIER')} "
+                              f"ver={bs.get('MARKETING_VERSION')}/{bs.get('CURRENT_PROJECT_VERSION')} "
+                              f"hardened={bs.get('ENABLE_HARDENED_RUNTIME')} "
+                              f"sign={bs.get('CODE_SIGN_IDENTITY')}"
+                          )
+
+          # 2. 同步 Swift 代码与 Info.plist 中的扩展 Bundle ID 与版本号占位符
+          for swift_path in glob.glob("**/*.swift", recursive=True):
+              with open(swift_path, "r", encoding="utf-8") as f:
+                  s = f.read()
+              new_s = re.sub(
+                  r'(let\s+extensionBundleIdentifier\s*=\s*)"[^"]+"',
+                  rf'\1"{ext_bundle_id}"',
+                  s,
+              )
+              if new_s != s:
+                  with open(swift_path, "w", encoding="utf-8") as f:
+                      f.write(new_s)
+                  print(f"Updated Swift extensionBundleIdentifier in {swift_path} -> {ext_bundle_id}")
+
+          for plist_path in glob.glob("**/*Info.plist", recursive=True):
+              with open(plist_path, "rb") as f:
+                  plist_data = plistlib.load(f)
+              changed = False
+              if "CFBundleIdentifier" in plist_data and plist_data["CFBundleIdentifier"] != "$(PRODUCT_BUNDLE_IDENTIFIER)":
+                  plist_data["CFBundleIdentifier"] = "$(PRODUCT_BUNDLE_IDENTIFIER)"
+                  changed = True
+              if "CFBundleShortVersionString" in plist_data and plist_data["CFBundleShortVersionString"] != "$(MARKETING_VERSION)":
+                  plist_data["CFBundleShortVersionString"] = "$(MARKETING_VERSION)"
+                  changed = True
+              if "CFBundleVersion" in plist_data and plist_data["CFBundleVersion"] != "$(CURRENT_PROJECT_VERSION)":
+                  plist_data["CFBundleVersion"] = "$(CURRENT_PROJECT_VERSION)"
+                  changed = True
+
+              # 注入 iCloud Ubiquitous Containers 配置
+              ubiquitous_containers = {
+                  "iCloud.com.nextmatrix.nodeauth": {
+                      "NSUbiquitousContainerIsDocumentScopePublic": True,
+                      "NSUbiquitousContainerName": "NodeAuth",
+                      "NSUbiquitousContainerSupportedFolderLevels": "Any",
+                  }
+              }
+              if plist_data.get("NSUbiquitousContainers") != ubiquitous_containers:
+                  plist_data["NSUbiquitousContainers"] = ubiquitous_containers
+                  changed = True
+
+              # 为 Host App 注入 Mac App Store 强制要求的应用分类
+              if "Extension" not in plist_path and plist_data.get("LSApplicationCategoryType") != "public.app-category.utilities":
+                  plist_data["LSApplicationCategoryType"] = "public.app-category.utilities"
+                  changed = True
+
+              if changed:
+                  with open(plist_path, "wb") as f:
+                      plistlib.dump(plist_data, f)
+                  print(f"Normalized Info.plist in {plist_path}")
+          PYEOF
+
+          cat <<'EOF' > .gitignore
+          .DS_Store
+          DerivedData/
+          build/
+          *.xcarchive
+          *.app
+          *.dmg
+          *.pkg
+          *.ipa
+          xcuserdata/
+          EOF
+
+      - name: Smoke Test Xcode Build (Developer ID or Ephemeral Self-Signed)
+        env:
+          DEV_ID_P12_B64: ${{ secrets.SAFARI_DEV_ID_CERT_P12 }}
+          DEV_ID_PASS: ${{ secrets.SAFARI_DEV_ID_CERT_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_VERSION: ${{ env.APP_VERSION }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/init-smoke.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          echo "SMOKE_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          if [ -n "$DEV_ID_P12_B64" ] && [ -n "$DEV_ID_PASS" ] && [ -n "$TEAM_ID" ]; then
+            echo "🔐 Using Developer ID Application certificate for smoke test..."
+            echo "$DEV_ID_P12_B64" | base64 --decode > "${RUNNER_TEMP}/smoke_dev_id.p12"
+            security import "${RUNNER_TEMP}/smoke_dev_id.p12" -k "$KEYCHAIN_PATH" -P "$DEV_ID_PASS" -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+            SIGN_TEAM="$TEAM_ID"
+            HARDENED="YES"
+          else
+            echo "🔐 Using ephemeral self-signed code-signing certificate for smoke test..."
+            /usr/bin/openssl req -x509 -newkey rsa:2048 -days 2 -nodes \
+              -keyout "${RUNNER_TEMP}/smoke.key" -out "${RUNNER_TEMP}/smoke.crt" \
+              -subj "/CN=NodeAuth Smoke Test" \
+              -addext "keyUsage=critical,digitalSignature" \
+              -addext "extendedKeyUsage=codeSigning"
+            /usr/bin/openssl pkcs12 -export \
+              -in "${RUNNER_TEMP}/smoke.crt" -inkey "${RUNNER_TEMP}/smoke.key" \
+              -out "${RUNNER_TEMP}/smoke.p12" -passout pass:"$KEYCHAIN_PASS"
+            security import "${RUNNER_TEMP}/smoke.p12" -k "$KEYCHAIN_PATH" -P "$KEYCHAIN_PASS" -T /usr/bin/codesign -T /usr/bin/security
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "${RUNNER_TEMP}/smoke.crt" || true
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            SIGN_IDENTITY="NodeAuth Smoke Test"
+            SIGN_TEAM=""
+            HARDENED="NO"
+          fi
+
+          cd "${GITHUB_WORKSPACE}/safari-xcode"
+          PROJ=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
+          SCHEME=$(xcodebuild -list -json -project "$PROJ" | python3 -c "import json,sys; print(json.load(sys.stdin)['project']['schemes'][0])")
+          echo "Testing build for project=$PROJ scheme=$SCHEME identity=$SIGN_IDENTITY"
+
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -derivedDataPath "${GITHUB_WORKSPACE}/derived" \
+            MACOSX_DEPLOYMENT_TARGET=13.3 \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="1" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$SIGN_TEAM" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ENABLE_HARDENED_RUNTIME=NO 2>&1 | tee "${RUNNER_TEMP}/xcodebuild-smoke.log" || {
+              echo "=== Extracted Xcode Errors ==="
+              grep -n -C 5 "error:" "${RUNNER_TEMP}/xcodebuild-smoke.log" || true
+              exit 1
+            }
+
+      - name: Commit & Push to SAFARI_XCODE_REPO_PATH
+        if: ${{ inputs.push_to_repo }}
+        run: |
+          cd "${GITHUB_WORKSPACE}/safari-xcode"
+          git config user.name "NodeAuth CI Bot"
+          git config user.email "ci@nextmatrix.app"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "ℹ️ No changes to commit."
+          else
+            git commit -m "chore: initialize macOS Safari Web Extension Xcode project"
+            git push -u origin HEAD:main
+            echo "✅ Pushed Xcode project to SAFARI_XCODE_REPO_PATH"
+          fi
+
+      - name: Archive Generated Xcode Project Artifact (Backup)
+        run: |
+          cd "${GITHUB_WORKSPACE}"
+          zip -q -r -P "${{ secrets.ARTIFACT_PASSWORD }}" safari-xcode-project-Encrypted.zip safari-xcode -x "safari-xcode/.git/*"
+
+      - name: Upload Backup Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: safari-xcode-project
+          path: safari-xcode-project-Encrypted.zip
+          retention-days: 7
+
+      - name: Cleanup Smoke Test Certificates & Keychain
+        if: always()
+        run: |
+          if [ -n "${SMOKE_KEYCHAIN_PATH:-}" ] && [ -f "$SMOKE_KEYCHAIN_PATH" ]; then
+            security delete-keychain "$SMOKE_KEYCHAIN_PATH" || true
+          fi
+          rm -f "${RUNNER_TEMP}/smoke_dev_id.p12" "${RUNNER_TEMP}/smoke.p12" "${RUNNER_TEMP}/smoke.key" "${RUNNER_TEMP}/smoke.crt" "${RUNNER_TEMP}/xcodebuild-smoke.log"

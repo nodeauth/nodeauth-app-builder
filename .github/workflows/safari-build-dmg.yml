@@ -1,0 +1,441 @@
+name: Safari - Build Extension for Direct .dmg
+
+on:
+  workflow_dispatch:
+    inputs:
+      browser_branch:
+        description: 'Branch of SAFARI_SOURCE_REPO_PATH'
+        required: true
+        default: 'main'
+        type: string
+      safari_branch:
+        description: 'Branch of SAFARI_XCODE_REPO_PATH'
+        required: true
+        default: 'main'
+        type: string
+      sign_mode:
+        description: 'Build mode: notarized-dmg or unsigned-debug'
+        required: true
+        default: 'notarized-dmg'
+        type: choice
+        options:
+          - notarized-dmg
+          - unsigned-debug
+      api_env:
+        description: 'License API environment: production or development'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - development
+      publish_release:
+        description: 'Release mode: publish to Cloudflare R2 (and retain 30-day CI artifact)'
+        required: true
+        default: false
+        type: boolean
+
+jobs:
+  build_safari_dmg:
+    name: Build Extension .dmg (${{ inputs.sign_mode }})
+    runs-on: macos-latest
+
+    steps:
+      - name: Check Required Secrets
+        run: |
+          if [ -z "${{ secrets.SAFARI_SOURCE_REPO_PATH }}" ] || [ -z "${{ secrets.SAFARI_XCODE_REPO_PATH }}" ] || [ -z "${{ secrets.MASTER_GITHUB_TOKEN }}" ]; then
+            echo "❌ 缺少仓库 Secrets (SAFARI_SOURCE_REPO_PATH / SAFARI_XCODE_REPO_PATH / MASTER_GITHUB_TOKEN)"
+            exit 1
+          fi
+          if [ "${{ inputs.sign_mode }}" = "notarized-dmg" ]; then
+            if [ -z "${{ secrets.SAFARI_DEV_ID_CERT_P12 }}" ] || [ -z "${{ secrets.SAFARI_DEV_ID_CERT_PASSWORD }}" ] || [ -z "${{ secrets.APPLE_TEAM_ID }}" ]; then
+              echo "❌ 缺少 Developer ID 签名 Secrets (SAFARI_DEV_ID_CERT_P12 / SAFARI_DEV_ID_CERT_PASSWORD / APPLE_TEAM_ID)"
+              exit 1
+            fi
+            if [ -z "${{ secrets.SAFARI_DEV_ID_EXTENSION_PROVISION_PROFILE }}" ]; then
+              echo "⚠️ 提示: 未配置 SAFARI_DEV_ID_EXTENSION_PROVISION_PROFILE，Safari 扩展将无法在沙盒中访问 iCloud Drive"
+            fi
+          fi
+          if [ "${{ inputs.publish_release }}" != "true" ] && [ -z "${{ secrets.ARTIFACT_PASSWORD }}" ]; then
+            echo "❌ 非正式发布模式需要配置 ARTIFACT_PASSWORD 对产物加密"
+            exit 1
+          fi
+          if [ "${{ inputs.publish_release }}" = "true" ]; then
+            if [ -z "${{ secrets.RELEASE_R2_ACCOUNT_ID }}" ] || [ -z "${{ secrets.RELEASE_R2_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.RELEASE_R2_SECRET_ACCESS_KEY }}" ] || [ -z "${{ secrets.RELEASE_R2_BUCKET }}" ] || [ -z "${{ secrets.RELEASE_R2_PUBLIC_URL }}" ]; then
+              echo "❌ 正式发布模式缺少 Cloudflare R2 存储凭据 (RELEASE_R2_ACCOUNT_ID / RELEASE_R2_ACCESS_KEY_ID / RELEASE_R2_SECRET_ACCESS_KEY / RELEASE_R2_BUCKET / RELEASE_R2_PUBLIC_URL)"
+              exit 1
+            fi
+          fi
+          if [ "${{ inputs.api_env }}" = "development" ] && [ "${{ inputs.publish_release }}" = "true" ]; then
+            echo "❌ 禁止在 publish_release=true（正式发布）时选择 api_env=development"
+            exit 1
+          fi
+
+      - name: Checkout Browser Extension Source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SAFARI_SOURCE_REPO_PATH }}
+          token: ${{ secrets.MASTER_GITHUB_TOKEN }}
+          ref: ${{ inputs.browser_branch }}
+          path: browser
+
+      - name: Checkout Safari Xcode Container
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SAFARI_XCODE_REPO_PATH }}
+          token: ${{ secrets.MASTER_GITHUB_TOKEN }}
+          ref: ${{ inputs.safari_branch }}
+          path: safari
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: browser/package-lock.json
+
+      - name: Build Safari Web Assets & Sync to Xcode Resources
+        run: |
+          cd "${GITHUB_WORKSPACE}/browser"
+          APP_VERSION=$(node -p "require('./package.json').version")
+          COMMIT_HASH=$(git rev-parse --short HEAD)
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+          echo "COMMIT_HASH=${COMMIT_HASH}" >> "$GITHUB_ENV"
+
+          if [ "${{ inputs.api_env }}" = "development" ]; then
+            export LICENSE_API_URL="https://license-dev.nextmatrix.app"
+            export QR_POLL_TTL_MS="30000"
+            echo "ENV_SUFFIX=-Dev" >> "$GITHUB_ENV"
+            echo "🔧 Building Safari assets with DEVELOPMENT API: ${LICENSE_API_URL} (QR_POLL_TTL_MS=${QR_POLL_TTL_MS})"
+          else
+            unset LICENSE_API_URL QR_POLL_TTL_MS
+            echo "ENV_SUFFIX=" >> "$GITHUB_ENV"
+            echo "🚀 Building Safari assets with PRODUCTION API"
+          fi
+
+          npm ci
+          npm run build:safari
+
+          MANIFEST_FILE=$(find "${GITHUB_WORKSPACE}/safari" -maxdepth 4 -name "manifest.json" | head -n 1)
+          if [ -z "$MANIFEST_FILE" ]; then
+            echo "❌ 未在 safari 仓库中找到 Extension Resources/manifest.json"
+            exit 1
+          fi
+          RESOURCES_DIR=$(dirname "$MANIFEST_FILE")
+          echo "Syncing Web assets into: $RESOURCES_DIR"
+          find "$RESOURCES_DIR" -mindepth 1 -delete
+          cp -R "${GITHUB_WORKSPACE}/browser/dist/." "$RESOURCES_DIR/"
+          ls -la "$RESOURCES_DIR"
+
+          # 同步 macOS Host App 静态资产与 Extension 源码/Entitlements
+          if [ -d "${GITHUB_WORKSPACE}/browser/safari" ]; then
+            TARGET_APP_DIR=$(find "${GITHUB_WORKSPACE}/safari" -maxdepth 2 -type d -name "*Safari*" ! -path "*Extension*" | head -n 1)
+            TARGET_EXT_DIR=$(find "${GITHUB_WORKSPACE}/safari" -maxdepth 2 -type d -name "*Extension*" | head -n 1)
+
+            if [ -n "$TARGET_APP_DIR" ]; then
+              echo "🎨 Syncing Host App assets from browser/safari to $TARGET_APP_DIR..."
+              find "${GITHUB_WORKSPACE}/browser/safari" -maxdepth 1 ! -name "safari" ! -name "extension" -exec cp -R {} "$TARGET_APP_DIR/" \;
+            fi
+
+            if [ -n "$TARGET_EXT_DIR" ] && [ -d "${GITHUB_WORKSPACE}/browser/safari/extension" ]; then
+              echo "🧩 Syncing Safari Extension native handler & entitlements to $TARGET_EXT_DIR..."
+              cp -R "${GITHUB_WORKSPACE}/browser/safari/extension/." "$TARGET_EXT_DIR/"
+            fi
+          fi
+
+      - name: Detect Xcode Project & Scheme
+        run: |
+          cd "${GITHUB_WORKSPACE}/safari"
+          PROJ=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
+          if [ -z "$PROJ" ]; then
+            echo "❌ 未找到 .xcodeproj 工程文件，请先运行 safari-generate-xcode-project.yml 生成项目仓库"
+            exit 1
+          fi
+          SCHEME=$(xcodebuild -list -json -project "$PROJ" | python3 -c "import json,sys; print(json.load(sys.stdin)['project']['schemes'][0])")
+          echo "XCODE_PROJECT=${PROJ}" >> "$GITHUB_ENV"
+          echo "XCODE_SCHEME=${SCHEME}" >> "$GITHUB_ENV"
+          echo "Detected project=${PROJ}, scheme=${SCHEME}"
+
+      # ==================== 分支 A：零证书本地热调试包 ====================
+      - name: Build Unsigned Debug .app (Ephemeral Self-Signed Cert)
+        if: ${{ inputs.sign_mode == 'unsigned-debug' }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/safari-debug.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -days 2 -nodes \
+            -keyout "${RUNNER_TEMP}/debug.key" -out "${RUNNER_TEMP}/debug.crt" \
+            -subj "/CN=NodeAuth Safari Debug" \
+            -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=codeSigning"
+          /usr/bin/openssl pkcs12 -export \
+            -in "${RUNNER_TEMP}/debug.crt" -inkey "${RUNNER_TEMP}/debug.key" \
+            -out "${RUNNER_TEMP}/debug.p12" -passout pass:"$KEYCHAIN_PASS"
+          security import "${RUNNER_TEMP}/debug.p12" -k "$KEYCHAIN_PATH" -P "$KEYCHAIN_PASS" -T /usr/bin/codesign -T /usr/bin/security
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "${RUNNER_TEMP}/debug.crt" || true
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          cd "${GITHUB_WORKSPACE}/safari"
+          set -o pipefail
+          xcodebuild build \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -derivedDataPath "${GITHUB_WORKSPACE}/derived" \
+            MACOSX_DEPLOYMENT_TARGET=13.3 \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${{ env.APP_VERSION }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="NodeAuth Safari Debug" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            ENABLE_HARDENED_RUNTIME=NO 2>&1 | tee "${RUNNER_TEMP}/xcodebuild-debug.log" || {
+              echo "=== Extracted Xcode Errors ==="
+              grep -n -C 5 "error:" "${RUNNER_TEMP}/xcodebuild-debug.log" || true
+              exit 1
+            }
+
+          APP_PATH=$(find "${GITHUB_WORKSPACE}/derived/Build/Products/Release" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "❌ 未找到构建产出的 .app"
+            exit 1
+          fi
+          mkdir -p "${GITHUB_WORKSPACE}/out"
+          cp -R "$APP_PATH" "${GITHUB_WORKSPACE}/out/"
+          cd "${GITHUB_WORKSPACE}/out"
+          APP_BASENAME=$(basename "$APP_PATH")
+          DEBUG_ZIP="NodeAuth-Safari-v${{ env.APP_VERSION }}-${{ env.COMMIT_HASH }}${{ env.ENV_SUFFIX }}-Debug-Encrypted.zip"
+          zip -q -r -P "${{ secrets.ARTIFACT_PASSWORD }}" "$DEBUG_ZIP" "$APP_BASENAME"
+          echo "ARTIFACT_NAME=NodeAuth-Safari-v${{ env.APP_VERSION }}${{ env.ENV_SUFFIX }}-Debug" >> "$GITHUB_ENV"
+          echo "ARTIFACT_PATH=${GITHUB_WORKSPACE}/out/${DEBUG_ZIP}" >> "$GITHUB_ENV"
+
+      # ==================== 分支 B：Developer ID 签名 + DMG 公证 ====================
+      - name: Import Developer ID Certificate & Provisioning Profile
+        if: ${{ inputs.sign_mode == 'notarized-dmg' }}
+        env:
+          CERT_P12_B64: ${{ secrets.SAFARI_DEV_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.SAFARI_DEV_ID_CERT_PASSWORD }}
+          DEV_ID_EXT_PROFILE_B64: ${{ secrets.SAFARI_DEV_ID_EXTENSION_PROVISION_PROFILE }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/safari-build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+          echo "$CERT_P12_B64" | base64 --decode > "${RUNNER_TEMP}/dev_id.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "${RUNNER_TEMP}/dev_id.p12" -k "$KEYCHAIN_PATH" -P "$CERT_PASS" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          DEV_ID_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$DEV_ID_IDENTITY" ]; then
+            echo "❌ 未在证书中找到 Developer ID Application 身份，请检查 SAFARI_DEV_ID_CERT_P12"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            exit 1
+          fi
+          echo "DEV_ID_IDENTITY=${DEV_ID_IDENTITY}" >> "$GITHUB_ENV"
+          echo "✅ Using Developer ID Identity: $DEV_ID_IDENTITY"
+
+          if [ -n "$DEV_ID_EXT_PROFILE_B64" ]; then
+            echo "$DEV_ID_EXT_PROFILE_B64" | base64 --decode > "${RUNNER_TEMP}/ext_dev_id.provisionprofile"
+            echo "DEV_ID_EXT_PROFILE_PATH=${RUNNER_TEMP}/ext_dev_id.provisionprofile" >> "$GITHUB_ENV"
+            echo "✅ Loaded Extension Developer ID Profile"
+          else
+            echo "⚠️ 未配置 SAFARI_DEV_ID_EXTENSION_PROVISION_PROFILE，扩展将缺少 iCloud 描述文件"
+          fi
+
+      - name: Archive macOS App (Clean Build)
+        if: ${{ inputs.sign_mode == 'notarized-dmg' }}
+        run: |
+          cd "${GITHUB_WORKSPACE}/safari"
+          ARCHIVE_PATH="${GITHUB_WORKSPACE}/build/NodeAuthSafari.xcarchive"
+          xcodebuild archive \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -archivePath "$ARCHIVE_PATH" \
+            MACOSX_DEPLOYMENT_TARGET=13.3 \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="${{ env.APP_VERSION }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+          APP_PATH=$(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "❌ Archive 中未找到 .app"
+            exit 1
+          fi
+          echo "SIGNED_APP_PATH=${APP_PATH}" >> "$GITHUB_ENV"
+
+      - name: Sign macOS App & Extension with Developer ID & iCloud Profile
+        if: ${{ inputs.sign_mode == 'notarized-dmg' }}
+        run: |
+          APP_PATH="${{ env.SIGNED_APP_PATH }}"
+          EXT_PATH=$(find "${APP_PATH}/Contents/PlugIns" -maxdepth 1 -name "*.appex" | head -n 1)
+          if [ -z "$EXT_PATH" ]; then
+            echo "❌ 未找到 Safari Extension 扩展插件"
+            exit 1
+          fi
+
+          EXT_ENTITLEMENTS=$(find "${GITHUB_WORKSPACE}/safari" -name "*Extension*.entitlements" | head -n 1)
+          APP_ENTITLEMENTS=$(find "${GITHUB_WORKSPACE}/safari" -name "*.entitlements" ! -name "*Extension*.entitlements" | head -n 1)
+
+          echo "Using Extension Entitlements: $EXT_ENTITLEMENTS"
+          echo "Using App Entitlements: $APP_ENTITLEMENTS"
+
+          # 1. 嵌入 Developer ID 描述文件到 Extension 包内
+          SIGN_EXT_ENTITLEMENTS="$EXT_ENTITLEMENTS"
+          if [ -n "${DEV_ID_EXT_PROFILE_PATH}" ] && [ -f "${DEV_ID_EXT_PROFILE_PATH}" ]; then
+            echo "📦 Embedding Developer ID profile to ${EXT_PATH}/Contents/embedded.provisionprofile..."
+            cp "${DEV_ID_EXT_PROFILE_PATH}" "${EXT_PATH}/Contents/embedded.provisionprofile"
+
+            # 手动 codesign 不会像 Xcode 那样从描述文件自动注入 application-identifier / team-identifier，
+            # 缺失时 iCloud Drive (clouddocs) 会拒绝服务，url(forUbiquityContainerIdentifier:) 返回 nil
+            PROFILE_PLIST="${RUNNER_TEMP}/ext_profile.plist"
+            security cms -D -i "${DEV_ID_EXT_PROFILE_PATH}" > "$PROFILE_PLIST"
+            PROFILE_APP_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$PROFILE_PLIST")
+            PROFILE_TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.team-identifier" "$PROFILE_PLIST")
+            SIGN_EXT_ENTITLEMENTS="${RUNNER_TEMP}/ext_signing.entitlements"
+            cp "$EXT_ENTITLEMENTS" "$SIGN_EXT_ENTITLEMENTS"
+            /usr/libexec/PlistBuddy -c "Delete :com.apple.application-identifier" "$SIGN_EXT_ENTITLEMENTS" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.team-identifier" "$SIGN_EXT_ENTITLEMENTS" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string ${PROFILE_APP_ID}" "$SIGN_EXT_ENTITLEMENTS"
+            /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string ${PROFILE_TEAM_ID}" "$SIGN_EXT_ENTITLEMENTS"
+            echo "✅ Injected application-identifier=${PROFILE_APP_ID}, team-identifier=${PROFILE_TEAM_ID}"
+          fi
+
+          # 2. 签名 Extension（硬化运行时 + 时间戳 + 真实 iCloud 沙盒权限）
+          echo "🔏 Signing Extension..."
+          codesign --force --options runtime --timestamp \
+            --sign "${DEV_ID_IDENTITY}" \
+            --entitlements "$SIGN_EXT_ENTITLEMENTS" \
+            "$EXT_PATH"
+
+          # 3. 签名 Host App（硬化运行时 + 时间戳 + 宿主沙盒权限）
+          echo "🔏 Signing Host App..."
+          codesign --force --options runtime --timestamp \
+            --sign "${DEV_ID_IDENTITY}" \
+            --entitlements "$APP_ENTITLEMENTS" \
+            "$APP_PATH"
+
+          # 4. 深度验证签名与权限
+          echo "=== Extension Entitlements ==="
+          codesign -d --entitlements :- "$EXT_PATH"
+          echo "=== App Signature Verification ==="
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+      - name: Create, Sign, Notarize & Staple DMG
+        if: ${{ inputs.sign_mode == 'notarized-dmg' }}
+        env:
+          ASC_KEY_ID: ${{ secrets.SAFARI_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.SAFARI_ASC_ISSUER_ID }}
+          ASC_KEY_P8_B64: ${{ secrets.SAFARI_ASC_API_KEY_P8 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/dmg-stage" "${GITHUB_WORKSPACE}/out"
+          cp -R "${{ env.SIGNED_APP_PATH }}" "${GITHUB_WORKSPACE}/dmg-stage/"
+          ln -s /Applications "${GITHUB_WORKSPACE}/dmg-stage/Applications"
+
+          DMG_NAME="NodeAuth-Safari-v${{ env.APP_VERSION }}${{ env.ENV_SUFFIX }}.dmg"
+          DMG_PATH="${GITHUB_WORKSPACE}/out/${DMG_NAME}"
+
+          hdiutil create \
+            -volname "NodeAuth for Safari" \
+            -srcfolder "${GITHUB_WORKSPACE}/dmg-stage" \
+            -ov \
+            -format UDZO \
+            "$DMG_PATH"
+
+          codesign --force --sign "${{ env.DEV_ID_IDENTITY }}" --timestamp "$DMG_PATH"
+
+          if [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8_B64" ]; then
+            echo "🔐 Submitting DMG for notarization via ASC API Key..."
+            echo "$ASC_KEY_P8_B64" | base64 --decode > "${RUNNER_TEMP}/notary_key.p8"
+            xcrun notarytool submit "$DMG_PATH" \
+              --key "${RUNNER_TEMP}/notary_key.p8" \
+              --key-id "$ASC_KEY_ID" \
+              --issuer "$ASC_ISSUER_ID" \
+              --wait
+          elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            echo "🔐 Submitting DMG for notarization via Apple ID..."
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+          else
+            echo "❌ 缺少公证凭据：请配置 SAFARI_ASC_* 或 APPLE_ID + APPLE_APP_PASSWORD + APPLE_TEAM_ID"
+            exit 1
+          fi
+
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl --assess --type open --context context:primary-signature -v "$DMG_PATH"
+
+          if [ "${{ inputs.publish_release }}" = "true" ]; then
+            echo "ARTIFACT_NAME=${DMG_NAME}" >> "$GITHUB_ENV"
+            echo "ARTIFACT_PATH=${DMG_PATH}" >> "$GITHUB_ENV"
+          else
+            ENC_ZIP="${DMG_NAME%.dmg}-Encrypted.zip"
+            cd "${GITHUB_WORKSPACE}/out"
+            zip -q -P "${{ secrets.ARTIFACT_PASSWORD }}" "$ENC_ZIP" "$DMG_NAME"
+            echo "ARTIFACT_NAME=NodeAuth-Safari-v${{ env.APP_VERSION }}${{ env.ENV_SUFFIX }}-NotarizedDMG" >> "$GITHUB_ENV"
+            echo "ARTIFACT_PATH=${GITHUB_WORKSPACE}/out/${ENC_ZIP}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload Artifact (Debug / Test Encrypted)
+        if: ${{ !inputs.publish_release }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.ARTIFACT_PATH }}
+          retention-days: 7
+
+      - name: Upload Artifact (Official Release Notarized DMG)
+        if: ${{ inputs.publish_release && inputs.sign_mode == 'notarized-dmg' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.ARTIFACT_PATH }}
+          retention-days: 30
+
+      - name: 发布至 Cloudflare R2
+        if: ${{ inputs.publish_release && inputs.sign_mode == 'notarized-dmg' }}
+        env:
+          RELEASE_R2_ACCOUNT_ID: ${{ secrets.RELEASE_R2_ACCOUNT_ID }}
+          RELEASE_R2_ACCESS_KEY_ID: ${{ secrets.RELEASE_R2_ACCESS_KEY_ID }}
+          RELEASE_R2_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_R2_SECRET_ACCESS_KEY }}
+          RELEASE_R2_BUCKET: ${{ secrets.RELEASE_R2_BUCKET }}
+          RELEASE_R2_PUBLIC_URL: ${{ secrets.RELEASE_R2_PUBLIC_URL }}
+          RELEASE_R2_PREFIX: ${{ secrets.RELEASE_R2_SAFARI_PREFIX || 'nodeauth/safari' }}
+          APP_VERSION: ${{ env.APP_VERSION }}
+          DMG_PATH: ${{ env.ARTIFACT_PATH }}
+          DMG_DIR: ${{ github.workspace }}/out
+        run: |
+          cd "${GITHUB_WORKSPACE}/browser"
+          node scripts/publish-release.js
+
+      - name: Cleanup Keychain, Certificates & Temporary Files
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "${RUNNER_TEMP}/dev_id.p12" "${RUNNER_TEMP}/notary_key.p8" \
+                "${RUNNER_TEMP}/debug.p12" "${RUNNER_TEMP}/debug.key" "${RUNNER_TEMP}/debug.crt" "${RUNNER_TEMP}/xcodebuild-debug.log"
+          rm -rf "${GITHUB_WORKSPACE}/out" "${GITHUB_WORKSPACE}/build" "${GITHUB_WORKSPACE}/dmg-stage"
