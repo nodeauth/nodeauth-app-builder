@@ -9,7 +9,7 @@ on:
         default: 'main'
         type: string
       architecture:
-        description: '目标 CPU 架构 (arm64-v8a: 现代手机主流/体积小; universal: 全架构通用兼容)'
+        description: '目标 CPU 架构 (仅非 Release 构建生效；勾选 publish_release 时将自动同时生成 arm64-v8a 与 universal 双包)'
         required: true
         default: 'universal'
         type: choice
@@ -81,16 +81,15 @@ jobs:
           COMMIT_HASH=$(git rev-parse --short HEAD)
           DATE=$(date +'%Y%m%d')
           ARCH="${{ inputs.architecture }}"
+          echo "APP_VERSION=${VERSION}" >> $GITHUB_ENV
           if [ "${{ inputs.publish_release }}" = "true" ]; then
-            # 公开 Release 采用风格 B：NodeAuth-v1.0.2-arm64-v8a.apk
-            APK_NAME="NodeAuth-v${VERSION}-${ARCH}"
+            echo "当前为正式 Release 发布模式，将同时生成 NodeAuth.apk (arm64-v8a) 与 NodeAuth-universal.apk (universal)"
           else
             # 内部测试追踪采用详细命名：NodeAuth-v1.0.2-commit-date-arm64-v8a-Internal
             APK_NAME="NodeAuth-v${VERSION}-${COMMIT_HASH}-${DATE}-${ARCH}-Internal"
+            echo "APK_NAME=${APK_NAME}" >> $GITHUB_ENV
+            echo "APK 产物名称将设置为: ${APK_NAME}.apk"
           fi
-          echo "APP_VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "APK_NAME=${APK_NAME}" >> $GITHUB_ENV
-          echo "APK 产物名称将设置为: ${APK_NAME}.apk"
 
       - name: 生成原生 Android 工程 (Prebuild)
         run: npx expo prebuild --platform android --clean
@@ -147,15 +146,36 @@ jobs:
           EOF
           echo "ProGuard 规则已成功追加至 android/app/proguard-rules.pro"
 
+      - name: 配置 Release 多架构分包策略 (ABI Splits)
+        if: ${{ inputs.publish_release }}
+        run: |
+          # 启用 AGP 原生 ABI Splits，单次 assembleRelease 同时产出纯正 arm64-v8a 分包与全架构 universal 通用包
+          node << 'EOF'
+          const fs = require('fs');
+          const file = 'android/app/build.gradle';
+          let content = fs.readFileSync(file, 'utf8');
+          const targetRegex = /^(\s*)signingConfigs\s*\{/m;
+          if (!targetRegex.test(content)) {
+            console.error('❌ 未找到 signingConfigs 配置块！');
+            process.exit(1);
+          }
+          content = content.replace(targetRegex, (match, indent) => {
+            return `${indent}splits {\n${indent}    abi {\n${indent}        reset()\n${indent}        enable true\n${indent}        universalApk true\n${indent}        include "armeabi-v7a", "arm64-v8a", "x86", "x86_64"\n${indent}    }\n${indent}}\n${match}`;
+          });
+          fs.writeFileSync(file, content, 'utf8');
+          console.log('✅ 已成功注入 ABI Splits 配置 (同时产出 arm64-v8a 与 universal APK)');
+          EOF
+          grep -A 10 "splits {" android/app/build.gradle
+
       - name: 编译并打上正式签名的 Release APK
         working-directory: android
         env:
           # 为 React Native Metro 静态资源与 JS 打包分配 4GB 内存，防止 Node.js 内存溢出
           NODE_OPTIONS: "--max-old-space-size=4096"
-        # 根据选择注入架构过滤参数（arm64-v8a 快速构建，universal 全架构打包），并开启 R8 混淆
+        # Release 发布模式通过 ABI Splits 一次性生成 arm64-v8a 与 universal 双包；非 Release 构建按所选架构编译
         run: |
           chmod +x gradlew
-          if [ "${{ inputs.architecture }}" = "arm64-v8a" ]; then
+          if [ "${{ inputs.publish_release }}" != "true" ] && [ "${{ inputs.architecture }}" = "arm64-v8a" ]; then
             ARCH_FLAGS="-PreactNativeArchitectures=arm64-v8a"
           else
             ARCH_FLAGS=""
@@ -170,11 +190,29 @@ jobs:
       - name: 重命名并检查 APK 产物
         working-directory: android/app/build/outputs/apk/release/
         run: |
-          # 兼容不同名字的 APK 产物
-          APK_FILE=$(ls *.apk | head -n 1)
-          mv "$APK_FILE" "${{ env.APK_NAME }}.apk"
-          echo "=== 检查生成的 APK 产物 ==="
-          ls -lh "${{ env.APK_NAME }}.apk"
+          if [ "${{ inputs.publish_release }}" = "true" ]; then
+            echo "=== 原始编译生成的 APK 列表 ==="
+            ls -lh *.apk
+            ARM64_APK=$(ls *arm64-v8a*.apk 2>/dev/null | head -n 1)
+            UNIVERSAL_APK=$(ls *universal*.apk 2>/dev/null | head -n 1)
+            if [ -z "$ARM64_APK" ] || [ -z "$UNIVERSAL_APK" ]; then
+              echo "错误: 未能同时找到 arm64-v8a 与 universal APK 产物!"
+              ls -la
+              exit 1
+            fi
+            mv "$ARM64_APK" "NodeAuth.apk"
+            mv "$UNIVERSAL_APK" "NodeAuth-universal.apk"
+            # 清理其余未对外发布的单架构分包 (armeabi-v7a, x86, x86_64)
+            rm -f *armeabi-v7a*.apk *x86*.apk
+            echo "=== 检查生成的 Release 双架构 APK 产物 ==="
+            ls -lh "NodeAuth.apk" "NodeAuth-universal.apk"
+          else
+            # 兼容不同名字的 APK 产物
+            APK_FILE=$(ls *.apk | head -n 1)
+            mv "$APK_FILE" "${{ env.APK_NAME }}.apk"
+            echo "=== 检查生成的 APK 产物 ==="
+            ls -lh "${{ env.APK_NAME }}.apk"
+          fi
 
       # 分支 1：日常构建 -> 加密打包并上传到 Artifacts (保留 7 天)
       - name: 加密构建产物 (非 Release 构建)
@@ -190,13 +228,21 @@ jobs:
           path: ${{ env.APK_NAME }}-Encrypted.zip
           retention-days: 7
 
-      # 分支 2：对外发布 Release -> 上传未加密 APK 到 Artifacts 并发布至 GitHub Release
-      - name: 上传未加密 APK 到 Artifacts (Release 构建)
+      # 分支 2：对外发布 Release -> 上传未加密双架构 APK 到 Artifacts 并发布至 GitHub Release
+      - name: 上传未加密 arm64-v8a APK 到 Artifacts (Release 构建)
         if: ${{ inputs.publish_release }}
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APK_NAME }}
-          path: android/app/build/outputs/apk/release/${{ env.APK_NAME }}.apk
+          name: NodeAuth.apk
+          path: android/app/build/outputs/apk/release/NodeAuth.apk
+          retention-days: 30
+
+      - name: 上传未加密 universal APK 到 Artifacts (Release 构建)
+        if: ${{ inputs.publish_release }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NodeAuth-universal.apk
+          path: android/app/build/outputs/apk/release/NodeAuth-universal.apk
           retention-days: 30
 
       - name: 发布官方 Release 并同步 License 服务端
@@ -206,12 +252,18 @@ jobs:
           TARGET_REPO: ${{ secrets.RELEASE_TRIGGER_TARGET_REPO || 'nextmatrixllc/nodeauth' }}
           LICENSE_API_URL: ${{ secrets.LICENSE_API_URL }}
           WEBHOOK_SECRET: ${{ secrets.VERSION_WEBHOOK_SECRET }}
+          RELEASE_R2_ACCOUNT_ID: ${{ secrets.RELEASE_R2_ACCOUNT_ID }}
+          RELEASE_R2_ACCESS_KEY_ID: ${{ secrets.RELEASE_R2_ACCESS_KEY_ID }}
+          RELEASE_R2_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_R2_SECRET_ACCESS_KEY }}
+          RELEASE_R2_BUCKET: ${{ secrets.RELEASE_R2_BUCKET }}
+          RELEASE_R2_PUBLIC_URL: ${{ secrets.RELEASE_R2_PUBLIC_URL }}
+          RELEASE_R2_PREFIX: ${{ secrets.RELEASE_R2_PREFIX }}
           APP_VERSION: ${{ env.APP_VERSION }}
           MIN_SUPPORTED_VERSION: ${{ inputs.min_supported_version }}
           NOTICE_LEVEL: ${{ inputs.notice_level }}
           APK_DIR: android/app/build/outputs/apk/release
         run: |
-          # 调用 nodeauth-app 核心发版总控引擎（Universal 优选、官方 Release 上传、License 原子化同步）
+          # 调用 nodeauth-app 核心发版总控引擎（Universal 优选、官方 Release 上传、R2 分发、License 原子化同步）
           node scripts/publish-release.js
 
       - name: 强制清理敏感凭据与临时文件
